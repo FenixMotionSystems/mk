@@ -55,41 +55,8 @@ impl Backend for WindowsBackend {
             return Self::press_chord(key);
         }
         let vk = Self::vk_of(key)?;
-
-        let mut inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: 0,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            },
-        ];
-
-        unsafe {
-            SendInput(
-                inputs.len() as u32,
-                inputs.as_mut_ptr(),
-                size_of::<INPUT>() as i32,
-            );
-        }
+        let mut inputs = [Self::key_input(vk, false), Self::key_input(vk, true)];
+        Self::send_inputs(&mut inputs);
         Ok(())
     }
 
@@ -106,7 +73,7 @@ impl Backend for WindowsBackend {
         // If duration_ms > 0, we can interpolate the movement.
         // Let's do interpolation using SetCursorPos!
         // To get the start position: GetCursorPos.
-        
+
         let start_pos = unsafe {
             let mut pos = std::mem::zeroed();
             if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pos) != 0 {
@@ -271,6 +238,12 @@ impl WindowsBackend {
             "shift" => VK_SHIFT,
             "alt" => VK_MENU,
             "super" | "win" | "meta" => VK_LWIN, // Left Windows key
+            f if f.len() > 1
+                && f.starts_with('f')
+                && f[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) =>
+            {
+                VK_F1 + f[1..].parse::<u16>().unwrap() - 1
+            }
             _ => {
                 // If it's a single character, we might map it or try to map it using VkKeyScan
                 if key.len() == 1 {
@@ -283,14 +256,39 @@ impl WindowsBackend {
         })
     }
 
+    /// One key event with its virtual key *and* its hardware scan code. Programs built with Qt
+    /// (DaVinci Resolve, for one) match shortcuts such as Shift+4 by scan code and ignore a
+    /// keystroke that arrives with `wScan: 0`, as a real keyboard never sends one.
     fn key_input(vk: u16, key_up: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+        let extended = matches!(
+            vk,
+            VK_UP
+                | VK_DOWN
+                | VK_LEFT
+                | VK_RIGHT
+                | VK_PRIOR
+                | VK_NEXT
+                | VK_HOME
+                | VK_END
+                | VK_INSERT
+                | VK_DELETE
+                | VK_LWIN
+                | VK_RWIN
+                | VK_APPS
+                | VK_DIVIDE
+        );
+        let mut flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
+        if extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
-                    dwFlags: if key_up { KEYEVENTF_KEYUP } else { 0 },
+                    wScan: scan,
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
                 },
