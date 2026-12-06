@@ -238,6 +238,10 @@ impl WindowsBackend {
             "shift" => VK_SHIFT,
             "alt" => VK_MENU,
             "super" | "win" | "meta" => VK_LWIN, // Left Windows key
+            // `+` is also the chord separator, so `ctrl++` cannot be written: `plus` names the key (as in
+            // xdotool), and `minus` goes with it.
+            "plus" => unsafe { VkKeyScanW(u16::from(b'+')) as u16 & 0xFF },
+            "minus" => unsafe { VkKeyScanW(u16::from(b'-')) as u16 & 0xFF },
             f if f.len() > 1
                 && f.starts_with('f')
                 && f[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) =>
