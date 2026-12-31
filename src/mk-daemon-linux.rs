@@ -1,9 +1,10 @@
+use mk::input::daemon;
 use std::fs;
-use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-const SOCKET_PATH: &str = "/tmp/mk-daemon.sock";
 const UINPUT_NAME: &str = "mk-virtual-keyboard";
 
 /// Daemon protocol version, reported via the `VERSION` command (`OK:<n>`).
@@ -646,126 +647,230 @@ fn unescape_text(s: &str) -> String {
     result
 }
 
-fn handle_client(mut stream: UnixStream, device: Arc<Mutex<UinputDevice>>) {
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 4096];
-        loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let msg = String::from_utf8_lossy(&buffer[..n]);
-                    // Only strip trailing newline(s) used as protocol delimiter.
-                    // Using trim() here would eat leading whitespace and embedded
-                    // newlines from text content — use trim_end instead.
-                    let msg = msg.trim_end_matches(|c: char| c == '\n' || c == '\r');
+/// Maximum length of one protocol line, excluding its `\n` delimiter.
+const MAX_COMMAND_LEN: usize = 1024 * 1024;
 
-                    let response = {
-                        let mut dev = device.lock().unwrap();
-                        match msg {
-                            "PING" => "OK".to_string(),
-                            "VERSION" => format!("OK:{PROTOCOL_VERSION}"),
-                            text if text.starts_with("TYPE:") => {
-                                let raw = &text[5..];
-                                // Client escapes \n→\\n and \\→\\\\ before sending.
-                                let text = unescape_text(raw);
-                                match dev.type_text(&text) {
-                                    Ok(()) => "OK".to_string(),
-                                    Err(e) => format!("ERR:{e}"),
-                                }
-                            }
-                            key if key.starts_with("KEY:") => {
-                                let key = &key[4..];
-                                if dev.press_key_combo(key) {
-                                    "OK".to_string()
-                                } else {
-                                    format!("ERR:unknown key:{key}")
-                                }
-                            }
-                            move_cmd if move_cmd.starts_with("MOVE:") => {
-                                let parts: Vec<&str> = move_cmd[5..].split(':').collect();
-                                if parts.len() == 2 {
-                                    if let (Ok(x), Ok(y)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
-                                        dev.move_absolute(x, y);
-                                        "OK".to_string()
-                                    } else {
-                                        "ERR:invalid coordinates".to_string()
-                                    }
-                                } else {
-                                    "ERR:invalid move command format".to_string()
-                                }
-                            }
-                            smooth_cmd if smooth_cmd.starts_with("MOVE_SMOOTH:") => {
-                                let parts: Vec<&str> = smooth_cmd[12..].split(':').collect();
-                                if parts.len() == 3 {
-                                    if let (Ok(x), Ok(y), Ok(duration)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>(), parts[2].parse::<u64>()) {
-                                        dev.move_smooth(x, y, duration);
-                                        "OK".to_string()
-                                    } else {
-                                        "ERR:invalid parameters".to_string()
-                                    }
-                                } else {
-                                    "ERR:invalid move_smooth command format".to_string()
-                                }
-                            }
-                            click_cmd if click_cmd.starts_with("CLICK:") => {
-                                let button_name = &click_cmd[6..];
-                                if let Some(code) = button_to_keycode(button_name) {
-                                    dev.press_mouse_button(code);
-                                    std::thread::sleep(std::time::Duration::from_millis(50));
-                                    dev.release_mouse_button(code);
-                                    "OK".to_string()
-                                } else {
-                                    format!("ERR:unknown mouse button:{button_name}")
-                                }
-                            }
-                            down_cmd if down_cmd.starts_with("MOUSE_DOWN:") => {
-                                let button_name = &down_cmd[11..];
-                                if let Some(code) = button_to_keycode(button_name) {
-                                    dev.press_mouse_button(code);
-                                    "OK".to_string()
-                                } else {
-                                    format!("ERR:unknown mouse button:{button_name}")
-                                }
-                            }
-                            up_cmd if up_cmd.starts_with("MOUSE_UP:") => {
-                                let button_name = &up_cmd[9..];
-                                if let Some(code) = button_to_keycode(button_name) {
-                                    dev.release_mouse_button(code);
-                                    "OK".to_string()
-                                } else {
-                                    format!("ERR:unknown mouse button:{button_name}")
-                                }
-                            }
-                            scroll_cmd if scroll_cmd.starts_with("SCROLL:") => {
-                                let parts: Vec<&str> = scroll_cmd[7..].split(':').collect();
-                                if parts.len() == 2 {
-                                    if let (Ok(clicks), Ok(horizontal)) = (parts[0].parse::<i32>(), parts[1].parse::<bool>()) {
-                                        dev.scroll(clicks, horizontal);
-                                        "OK".to_string()
-                                    } else {
-                                        "ERR:invalid scroll parameters".to_string()
-                                    }
-                                } else {
-                                    "ERR:invalid scroll command format".to_string()
-                                }
-                            }
-                            _ => format!("ERR:unknown command:{msg}"),
-                        }
-                    };
+#[derive(Debug)]
+enum LineOutcome {
+    /// A complete line with the `\n` (and an optional `\r` before it)
+    /// removed; everything else, including leading and trailing spaces, is
+    /// kept verbatim.
+    Command(String),
+    /// A complete line that is not valid UTF-8.
+    InvalidUtf8,
+    /// The line exceeded `MAX_COMMAND_LEN`. The caller reports the error and
+    /// closes the connection.
+    TooLong,
+    /// End of stream, with or without an unterminated line: nothing to run.
+    Closed,
+}
 
-                    let _ = stream.write_all(format!("{response}\n").as_bytes());
-                }
-                Err(_) => break,
+/// Read one `\n`-terminated command from `reader`.
+///
+/// The protocol is one command per line (the client escapes newlines in text),
+/// so a command can arrive split across several reads and several commands can
+/// arrive in a single read. Bytes are buffered in chunks up to `MAX_COMMAND_LEN`
+/// so an endless line cannot make us allocate without bound. A command whose
+/// line never ends — the peer closes first — is not executed.
+fn read_command_line<R: BufRead>(reader: &mut R) -> LineOutcome {
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let (take, done) = {
+            let chunk = match reader.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return LineOutcome::Closed,
+            };
+            if chunk.is_empty() {
+                return LineOutcome::Closed;
+            }
+            let (content, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(pos) => (&chunk[..pos], true),
+                None => (chunk, false),
+            };
+            if line.len() + content.len() > MAX_COMMAND_LEN {
+                return LineOutcome::TooLong;
+            }
+            line.extend_from_slice(content);
+            (content.len() + usize::from(done), done)
+        };
+        reader.consume(take);
+        if done {
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return match String::from_utf8(line) {
+                Ok(cmd) => LineOutcome::Command(cmd),
+                Err(_) => LineOutcome::InvalidUtf8,
+            };
+        }
+    }
+}
+
+/// Run the line protocol over `reader`/`writer`: read one command, hand it to
+/// `execute`, and write back its single-line response.
+fn serve_commands<R: BufRead, W: Write, F: FnMut(&str) -> String>(
+    reader: &mut R,
+    writer: &mut W,
+    mut execute: F,
+) {
+    loop {
+        let response = match read_command_line(reader) {
+            LineOutcome::Command(cmd) => execute(&cmd),
+            LineOutcome::InvalidUtf8 => "ERR:invalid UTF-8".to_string(),
+            LineOutcome::TooLong => {
+                let _ = writer.write_all(b"ERR:command too long\n");
+                return;
+            }
+            LineOutcome::Closed => return,
+        };
+        if writer.write_all(format!("{response}\n").as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+fn execute_command(msg: &str, dev: &mut UinputDevice) -> String {
+    match msg {
+        "PING" => "OK".to_string(),
+        "VERSION" => format!("OK:{PROTOCOL_VERSION}"),
+        text if text.starts_with("TYPE:") => {
+            let raw = &text[5..];
+            // Client escapes \n→\\n and \\→\\\\ before sending.
+            let text = unescape_text(raw);
+            match dev.type_text(&text) {
+                Ok(()) => "OK".to_string(),
+                Err(e) => format!("ERR:{e}"),
             }
         }
+        key if key.starts_with("KEY:") => {
+            let key = &key[4..];
+            if dev.press_key_combo(key) {
+                "OK".to_string()
+            } else {
+                format!("ERR:unknown key:{key}")
+            }
+        }
+        move_cmd if move_cmd.starts_with("MOVE:") => {
+            let parts: Vec<&str> = move_cmd[5..].split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(x), Ok(y)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>()) {
+                    dev.move_absolute(x, y);
+                    "OK".to_string()
+                } else {
+                    "ERR:invalid coordinates".to_string()
+                }
+            } else {
+                "ERR:invalid move command format".to_string()
+            }
+        }
+        smooth_cmd if smooth_cmd.starts_with("MOVE_SMOOTH:") => {
+            let parts: Vec<&str> = smooth_cmd[12..].split(':').collect();
+            if parts.len() == 3 {
+                if let (Ok(x), Ok(y), Ok(duration)) = (parts[0].parse::<i32>(), parts[1].parse::<i32>(), parts[2].parse::<u64>()) {
+                    dev.move_smooth(x, y, duration);
+                    "OK".to_string()
+                } else {
+                    "ERR:invalid parameters".to_string()
+                }
+            } else {
+                "ERR:invalid move_smooth command format".to_string()
+            }
+        }
+        click_cmd if click_cmd.starts_with("CLICK:") => {
+            let button_name = &click_cmd[6..];
+            if let Some(code) = button_to_keycode(button_name) {
+                dev.press_mouse_button(code);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                dev.release_mouse_button(code);
+                "OK".to_string()
+            } else {
+                format!("ERR:unknown mouse button:{button_name}")
+            }
+        }
+        down_cmd if down_cmd.starts_with("MOUSE_DOWN:") => {
+            let button_name = &down_cmd[11..];
+            if let Some(code) = button_to_keycode(button_name) {
+                dev.press_mouse_button(code);
+                "OK".to_string()
+            } else {
+                format!("ERR:unknown mouse button:{button_name}")
+            }
+        }
+        up_cmd if up_cmd.starts_with("MOUSE_UP:") => {
+            let button_name = &up_cmd[9..];
+            if let Some(code) = button_to_keycode(button_name) {
+                dev.release_mouse_button(code);
+                "OK".to_string()
+            } else {
+                format!("ERR:unknown mouse button:{button_name}")
+            }
+        }
+        scroll_cmd if scroll_cmd.starts_with("SCROLL:") => {
+            let parts: Vec<&str> = scroll_cmd[7..].split(':').collect();
+            if parts.len() == 2 {
+                if let (Ok(clicks), Ok(horizontal)) = (parts[0].parse::<i32>(), parts[1].parse::<bool>()) {
+                    dev.scroll(clicks, horizontal);
+                    "OK".to_string()
+                } else {
+                    "ERR:invalid scroll parameters".to_string()
+                }
+            } else {
+                "ERR:invalid scroll command format".to_string()
+            }
+        }
+        _ => format!("ERR:unknown command:{msg}"),
+    }
+}
+
+fn handle_client(stream: UnixStream, device: Arc<Mutex<UinputDevice>>) {
+    std::thread::spawn(move || {
+        let Ok(read_stream) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(read_stream);
+        let mut writer = stream;
+        serve_commands(&mut reader, &mut writer, |msg| {
+            let mut dev = device.lock().unwrap();
+            execute_command(msg, &mut dev)
+        });
     });
+}
+
+/// Uid the socket should belong to when started under sudo: the user who ran
+/// sudo (SUDO_UID), never root. `None` when not root or SUDO_UID is absent or
+/// not a valid non-root uid.
+fn sudo_owner_uid() -> Option<u32> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let raw = std::env::var("SUDO_UID").ok()?;
+    parse_sudo_uid(&raw)
+}
+
+fn parse_sudo_uid(raw: &str) -> Option<u32> {
+    match raw.trim().parse::<u32>() {
+        Ok(uid) if uid != 0 => Some(uid),
+        _ => None,
+    }
+}
+
+fn chown_socket(path: &std::path::Path, uid: u32) -> std::io::Result<()> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path contains a NUL byte",
+        )
+    })?;
+    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, u32::MAX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
-
-    // Clean up old socket
-    let _ = fs::remove_file(SOCKET_PATH);
 
     // Parse --foreground flag
     let _foreground = args.iter().any(|a| a == "--foreground" || a == "-f");
@@ -777,6 +882,23 @@ pub fn main() {
         if libc::getuid() != 0 {
             eprintln!("mk-daemon: WARNING - not running as root, uinput may fail");
         }
+    }
+
+    let socket_path = daemon::daemon_socket_path();
+
+    // A stale socket left by a dead daemon is removed; a live daemon, or
+    // anything that is not a socket, stops the start instead of being
+    // replaced.
+    if let Err(e) = daemon::prepare_socket_path(&socket_path) {
+        eprintln!("mk-daemon: {e}");
+        std::process::exit(1);
+    }
+
+    // An older version bound its socket in /tmp: remove that leftover if it
+    // is stale. Never a reason to stop: anyone can listen on a path in /tmp,
+    // and refusing to start would hand every local user an off switch.
+    if let Err(e) = daemon::clean_legacy_socket() {
+        eprintln!("mk-daemon: WARNING - {e}. This version does not use it; if it is an old mk-daemon, stop it");
     }
 
     // Create uinput device
@@ -792,32 +914,29 @@ pub fn main() {
         }
     };
 
-    // Create socket
-    let listener = match UnixListener::bind(SOCKET_PATH) {
-        Ok(l) => {
-            eprintln!("mk-daemon: listening on {SOCKET_PATH}");
-            // Set permissions so only the owner can connect
-            let _ = fs::set_permissions(
-                SOCKET_PATH,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            );
-            
-            // If run under sudo, chown the socket to the original user
-            if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
-                if let Ok(uid) = sudo_uid_str.parse::<u32>() {
-                    let c_path = std::ffi::CString::new(SOCKET_PATH).unwrap();
-                    unsafe {
-                        libc::chown(c_path.as_ptr(), uid, u32::MAX);
-                    }
-                }
-            }
-            l
-        }
+    // Create socket. It is born with mode 0600: the umask is narrowed around
+    // the bind, so there is no window where it is looser.
+    let listener = match daemon::bind_private_socket(&socket_path) {
+        Ok(l) => l,
         Err(e) => {
-            eprintln!("mk-daemon: failed to bind socket: {e}");
+            eprintln!("mk-daemon: {e}");
             std::process::exit(1);
         }
     };
+    eprintln!("mk-daemon: listening on {}", socket_path.display());
+
+    // Under sudo the socket belongs to the user who invoked sudo, not to
+    // root, or that user could not connect to their own daemon.
+    if let Some(uid) = sudo_owner_uid()
+        && let Err(e) = chown_socket(&socket_path, uid)
+    {
+        eprintln!(
+            "mk-daemon: failed to hand socket {} to uid {uid}: {e}",
+            socket_path.display()
+        );
+        let _ = fs::remove_file(&socket_path);
+        std::process::exit(1);
+    }
 
     // Set socket to non-blocking for clean shutdown
     listener.set_nonblocking(true).ok();
@@ -858,6 +977,176 @@ pub fn main() {
     }
 
     eprintln!("mk-daemon: shutting down...");
-    let _ = fs::remove_file(SOCKET_PATH);
+    let _ = fs::remove_file(&socket_path);
     eprintln!("mk-daemon: stopped.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufReader, Cursor, Read as _};
+
+    fn read_response_line(reader: &mut impl BufRead) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line
+    }
+
+    /// Start `serve_commands` on a socketpair, recording every command it sees.
+    fn pair_server() -> (UnixStream, std::thread::JoinHandle<Vec<String>>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut reader = BufReader::new(server.try_clone().unwrap());
+            let mut writer = server;
+            let recorder = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = recorder.clone();
+            serve_commands(&mut reader, &mut writer, |cmd| {
+                sink.lock().unwrap().push(cmd.to_string());
+                "OK".to_string()
+            });
+            recorder.lock().unwrap().clone()
+        });
+        (client, handle)
+    }
+
+    #[test]
+    fn long_command_split_in_small_chunks_arrives_whole() {
+        let (client, handle) = pair_server();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+        let text: String = std::iter::repeat_n("añ", 50_000).collect();
+        assert_eq!(text.chars().count(), 100_000);
+
+        let payload = format!("TYPE:{text}\n");
+        for chunk in payload.as_bytes().chunks(7) {
+            writer.write_all(chunk).unwrap();
+        }
+
+        assert_eq!(read_response_line(&mut reader), "OK\n");
+        drop(writer);
+        drop(reader);
+        assert_eq!(handle.join().unwrap(), vec![format!("TYPE:{text}")]);
+    }
+
+    #[test]
+    fn two_commands_in_one_write_are_two_commands() {
+        let (client, handle) = pair_server();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+
+        writer.write_all(b"PING\nVERSION\n").unwrap();
+
+        assert_eq!(read_response_line(&mut reader), "OK\n");
+        assert_eq!(read_response_line(&mut reader), "OK\n");
+        drop(writer);
+        drop(reader);
+        assert_eq!(handle.join().unwrap(), vec!["PING", "VERSION"]);
+    }
+
+    #[test]
+    fn invalid_utf8_is_reported_and_next_command_still_works() {
+        let (client, handle) = pair_server();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+
+        writer.write_all(b"TYPE:\xff\xfe\nPING\n").unwrap();
+
+        assert_eq!(read_response_line(&mut reader), "ERR:invalid UTF-8\n");
+        assert_eq!(read_response_line(&mut reader), "OK\n");
+        drop(writer);
+        drop(reader);
+        assert_eq!(handle.join().unwrap(), vec!["PING"]);
+    }
+
+    #[test]
+    fn command_over_the_limit_is_rejected_and_closes_the_connection() {
+        let (client, handle) = pair_server();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+
+        // The server stops reading once the cap is crossed, so the tail of
+        // this write may fail with a broken pipe; that is expected.
+        let big = vec![b'a'; MAX_COMMAND_LEN + 16];
+        let _ = writer.write_all(&big);
+
+        assert_eq!(read_response_line(&mut reader), "ERR:command too long\n");
+
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty(), "daemon should have closed the connection");
+        drop(writer);
+        assert!(handle.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unterminated_command_is_not_executed_when_the_connection_closes() {
+        let mut seen = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        serve_commands(
+            &mut Cursor::new(b"PING".to_vec()),
+            &mut out,
+            |cmd| {
+                seen.push(cmd.to_string());
+                "OK".to_string()
+            },
+        );
+        assert!(seen.is_empty());
+        assert!(out.is_empty());
+
+        let (client, handle) = pair_server();
+        let mut writer = client;
+        writer.write_all(b"PING").unwrap();
+        drop(writer);
+        assert!(handle.join().unwrap().is_empty());
+    }
+
+    #[test]
+    fn spaces_are_preserved_and_only_the_line_delimiter_is_removed() {
+        let (client, handle) = pair_server();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut writer = client;
+
+        writer
+            .write_all(b"  TYPE:  hola  \r\nTYPE: x \nPING\r\n")
+            .unwrap();
+
+        for _ in 0..3 {
+            assert_eq!(read_response_line(&mut reader), "OK\n");
+        }
+        drop(writer);
+        drop(reader);
+        assert_eq!(
+            handle.join().unwrap(),
+            vec!["  TYPE:  hola  ", "TYPE: x ", "PING"]
+        );
+    }
+
+    #[test]
+    fn sudo_uid_must_be_a_non_root_uid() {
+        assert_eq!(parse_sudo_uid("1000"), Some(1000));
+        assert_eq!(parse_sudo_uid(" 1000\n"), Some(1000));
+        assert_eq!(parse_sudo_uid("0"), None);
+        assert_eq!(parse_sudo_uid(""), None);
+        assert_eq!(parse_sudo_uid("-1"), None);
+        assert_eq!(parse_sudo_uid("root"), None);
+        assert_eq!(parse_sudo_uid("99999999999999999999"), None);
+    }
+
+    #[test]
+    fn read_command_line_keeps_edges_and_accepts_exactly_the_limit() {
+        let mut cursor = Cursor::new(b"  hi  \r\n".to_vec());
+        assert!(matches!(
+            read_command_line(&mut cursor),
+            LineOutcome::Command(cmd) if cmd == "  hi  "
+        ));
+
+        let exact = vec![b'a'; MAX_COMMAND_LEN];
+        let mut line = exact.clone();
+        line.push(b'\n');
+        let mut cursor = Cursor::new(line);
+        assert!(matches!(
+            read_command_line(&mut cursor),
+            LineOutcome::Command(cmd) if cmd.len() == MAX_COMMAND_LEN
+        ));
+    }
 }

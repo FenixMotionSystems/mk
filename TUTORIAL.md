@@ -33,7 +33,13 @@ Puedes iniciarlo de dos formas:
   ```
 
 > [!IMPORTANT]
-> **Seguridad mejorada:** Al iniciar el daemon (incluso con `sudo`), el socket de conexión `/tmp/mk-daemon.sock` se asignará automáticamente a tu usuario original con permisos `srw-------` (`0o600`). Esto garantiza que **ningún otro usuario del equipo pueda enviar teclas a tu pantalla**.
+> **Seguridad mejorada:** el socket de conexión ya no vive en `/tmp` (un directorio escribible por cualquiera, donde otro usuario podría crearlo antes que el daemon y quedarse con lo que se le envía). Ahora es:
+> - `/run/mk-daemon.sock` si el daemon corre como root (también con `sudo`);
+> - `$XDG_RUNTIME_DIR/mk-daemon.sock` (o `/run/user/<uid>/mk-daemon.sock` si esa variable no está definida) si corre como tu usuario.
+>
+> El socket nace ya con permisos `srw-------` (`0o600`) y, con `sudo`, pertenece a tu usuario original. Además, el cliente comprueba con `SO_PEERCRED` que al otro lado está root o tu mismo usuario antes de enviar nada. Si aún queda un `/tmp/mk-daemon.sock` de una versión anterior, `mk doctor` te avisa de que hay un daemon viejo que reiniciar; no se usa.
+>
+> Para limpiar el socket antiguo, reinicia el daemon una vez: `sudo mk daemon restart`.
 
 ### Comprobar el estado
 ```bash
