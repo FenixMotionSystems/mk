@@ -895,11 +895,10 @@ pub fn main() {
     }
 
     // An older version bound its socket in /tmp: remove that leftover if it
-    // is stale, and refuse to start while an outdated daemon still answers
-    // there.
+    // is stale. Never a reason to stop: anyone can listen on a path in /tmp,
+    // and refusing to start would hand every local user an off switch.
     if let Err(e) = daemon::clean_legacy_socket() {
-        eprintln!("mk-daemon: {e}; stop it first (sudo mk daemon stop)");
-        std::process::exit(1);
+        eprintln!("mk-daemon: WARNING - {e}. This version does not use it; if it is an old mk-daemon, stop it");
     }
 
     // Create uinput device

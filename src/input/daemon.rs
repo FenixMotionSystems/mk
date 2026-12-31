@@ -70,8 +70,9 @@ pub fn legacy_socket_path() -> &'static Path {
 }
 
 /// Clean up the old /tmp socket left by versions that bound there: a stale
-/// socket nobody answers on is removed; a daemon still answering on it is an
-/// error (stop it first); anything else at that path is left alone.
+/// socket nobody answers on is removed; one that still answers is an error for
+/// the caller to report, not to stop on (whoever listens there may be anyone);
+/// anything else at that path is left alone.
 pub fn clean_legacy_socket() -> Result<()> {
     let path = legacy_socket_path();
     let Ok(meta) = std::fs::symlink_metadata(path) else {
