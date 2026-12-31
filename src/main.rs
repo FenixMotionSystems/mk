@@ -1317,8 +1317,13 @@ fn daemon_stop() -> Result<()> {
         println!("mk-daemon was not running.");
     }
 
-    // Clean up socket
-    let _ = std::fs::remove_file("/tmp/mk-daemon.sock");
+    // Clean up the socket of the daemon we just stopped: our user's and
+    // root's (whichever exists with permission).
+    for path in input::daemon::client_socket_paths() {
+        let _ = std::fs::remove_file(path);
+    }
+    // Also clear the old /tmp socket if the stopped daemon was an outdated one.
+    let _ = input::daemon::clean_legacy_socket();
 
     Ok(())
 }
@@ -1417,8 +1422,8 @@ fn daemon_systemd(apply: bool) -> Result<()> {
 
 #[cfg(target_os = "linux")]
 fn daemon_status() -> Result<()> {
-    if input::daemon::daemon_is_running() {
-        println!("mk-daemon: running (socket /tmp/mk-daemon.sock)");
+    if let Some(path) = input::daemon::active_socket_path() {
+        println!("mk-daemon: running (socket {})", path.display());
         match input::daemon::ping_daemon() {
             Ok(()) => println!("  Response: OK"),
             Err(e) => println!("  Ping failed: {e}"),

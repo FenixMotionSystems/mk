@@ -106,8 +106,8 @@ pub fn run() -> Result<()> {
 #[cfg(target_os = "linux")]
 fn print_daemon() {
     println!("\nDaemon (mk-daemon):");
-    if input::daemon::daemon_is_running() {
-        println!("  [✓] socket live (/tmp/mk-daemon.sock)");
+    if let Some(path) = input::daemon::active_socket_path() {
+        println!("  [✓] socket live ({})", path.display());
         match input::daemon::ping_daemon() {
             Ok(()) => println!("  [✓] PING OK"),
             Err(e) => println!("  [✗] ping failed: {e}"),
@@ -117,7 +117,22 @@ fn print_daemon() {
             Err(e) => println!("  protocol version: unknown ({e})"),
         }
     } else {
-        println!("  [ ] not running (no live socket) — start: sudo mk-daemon");
+        let looked: Vec<String> = input::daemon::client_socket_paths()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        println!(
+            "  [ ] not running (no live socket at {}) — start: sudo mk-daemon",
+            looked.join(" or ")
+        );
+    }
+    // An outdated daemon may still be listening on the old /tmp socket. It is
+    // not used; just say so, so the user restarts it.
+    if input::daemon::legacy_socket_path().exists() {
+        println!(
+            "  [!] old socket {} exists: an outdated mk-daemon is still running there — restart it (sudo mk daemon restart)",
+            input::daemon::legacy_socket_path().display()
+        );
     }
     // Opening /dev/uinput O_RDWR has no side effects; it just proves the
     // daemon *could* run here (as root) or not (permission denied).

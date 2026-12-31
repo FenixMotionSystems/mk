@@ -1,9 +1,10 @@
+use mk::input::daemon;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-const SOCKET_PATH: &str = "/tmp/mk-daemon.sock";
 const UINPUT_NAME: &str = "mk-virtual-keyboard";
 
 /// Daemon protocol version, reported via the `VERSION` command (`OK:<n>`).
@@ -836,6 +837,151 @@ fn handle_client(stream: UnixStream, device: Arc<Mutex<UinputDevice>>) {
     });
 }
 
+/// Uid the socket should belong to when started under sudo: the user who ran
+/// sudo (SUDO_UID), never root. `None` when not root or SUDO_UID is absent or
+/// not a valid non-root uid.
+fn sudo_owner_uid() -> Option<u32> {
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let raw = std::env::var("SUDO_UID").ok()?;
+    parse_sudo_uid(&raw)
+}
+
+fn parse_sudo_uid(raw: &str) -> Option<u32> {
+    match raw.trim().parse::<u32>() {
+        Ok(uid) if uid != 0 => Some(uid),
+        _ => None,
+    }
+}
+
+fn chown_socket(path: &std::path::Path, uid: u32) -> std::io::Result<()> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path contains a NUL byte",
+        )
+    })?;
+    let rc = unsafe { libc::chown(c_path.as_ptr(), uid, u32::MAX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Parse --foreground flag
+    let _foreground = args.iter().any(|a| a == "--foreground" || a == "-f");
+
+    eprintln!("mk-daemon: starting...");
+
+    // Check if running as root
+    unsafe {
+        if libc::getuid() != 0 {
+            eprintln!("mk-daemon: WARNING - not running as root, uinput may fail");
+        }
+    }
+
+    let socket_path = daemon::daemon_socket_path();
+
+    // A stale socket left by a dead daemon is removed; a live daemon, or
+    // anything that is not a socket, stops the start instead of being
+    // replaced.
+    if let Err(e) = daemon::prepare_socket_path(&socket_path) {
+        eprintln!("mk-daemon: {e}");
+        std::process::exit(1);
+    }
+
+    // An older version bound its socket in /tmp: remove that leftover if it
+    // is stale, and refuse to start while an outdated daemon still answers
+    // there.
+    if let Err(e) = daemon::clean_legacy_socket() {
+        eprintln!("mk-daemon: {e}; stop it first (sudo mk daemon stop)");
+        std::process::exit(1);
+    }
+
+    // Create uinput device
+    let device = match UinputDevice::create() {
+        Ok(d) => {
+            eprintln!("mk-daemon: virtual keyboard created: {}", UINPUT_NAME);
+            Arc::new(Mutex::new(d))
+        }
+        Err(e) => {
+            eprintln!("mk-daemon: failed to create uinput device: {e}");
+            eprintln!("mk-daemon: make sure /dev/uinput is accessible");
+            std::process::exit(1);
+        }
+    };
+
+    // Create socket. It is born with mode 0600: the umask is narrowed around
+    // the bind, so there is no window where it is looser.
+    let listener = match daemon::bind_private_socket(&socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("mk-daemon: {e}");
+            std::process::exit(1);
+        }
+    };
+    eprintln!("mk-daemon: listening on {}", socket_path.display());
+
+    // Under sudo the socket belongs to the user who invoked sudo, not to
+    // root, or that user could not connect to their own daemon.
+    if let Some(uid) = sudo_owner_uid()
+        && let Err(e) = chown_socket(&socket_path, uid)
+    {
+        eprintln!(
+            "mk-daemon: failed to hand socket {} to uid {uid}: {e}",
+            socket_path.display()
+        );
+        let _ = fs::remove_file(&socket_path);
+        std::process::exit(1);
+    }
+
+    // Set socket to non-blocking for clean shutdown
+    listener.set_nonblocking(true).ok();
+
+    eprintln!("mk-daemon: ready. Press Ctrl+C to stop.");
+
+    // Handle Ctrl+C
+    static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    extern "C" fn signal_handler(_: libc::c_int) {
+        STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    unsafe {
+        libc::signal(libc::SIGINT, signal_handler as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, signal_handler as *const () as libc::sighandler_t);
+    }
+
+    loop {
+        if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                handle_client(stream, device.clone());
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+        }
+    }
+
+    eprintln!("mk-daemon: shutting down...");
+    let _ = fs::remove_file(&socket_path);
+    eprintln!("mk-daemon: stopped.");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,8 +1005,7 @@ mod tests {
                 sink.lock().unwrap().push(cmd.to_string());
                 "OK".to_string()
             });
-            let out = recorder.lock().unwrap().clone();
-            out
+            recorder.lock().unwrap().clone()
         });
         (client, handle)
     }
@@ -978,6 +1123,17 @@ mod tests {
     }
 
     #[test]
+    fn sudo_uid_must_be_a_non_root_uid() {
+        assert_eq!(parse_sudo_uid("1000"), Some(1000));
+        assert_eq!(parse_sudo_uid(" 1000\n"), Some(1000));
+        assert_eq!(parse_sudo_uid("0"), None);
+        assert_eq!(parse_sudo_uid(""), None);
+        assert_eq!(parse_sudo_uid("-1"), None);
+        assert_eq!(parse_sudo_uid("root"), None);
+        assert_eq!(parse_sudo_uid("99999999999999999999"), None);
+    }
+
+    #[test]
     fn read_command_line_keeps_edges_and_accepts_exactly_the_limit() {
         let mut cursor = Cursor::new(b"  hi  \r\n".to_vec());
         assert!(matches!(
@@ -994,105 +1150,4 @@ mod tests {
             LineOutcome::Command(cmd) if cmd.len() == MAX_COMMAND_LEN
         ));
     }
-}
-
-pub fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    // Clean up old socket
-    let _ = fs::remove_file(SOCKET_PATH);
-
-    // Parse --foreground flag
-    let _foreground = args.iter().any(|a| a == "--foreground" || a == "-f");
-
-    eprintln!("mk-daemon: starting...");
-
-    // Check if running as root
-    unsafe {
-        if libc::getuid() != 0 {
-            eprintln!("mk-daemon: WARNING - not running as root, uinput may fail");
-        }
-    }
-
-    // Create uinput device
-    let device = match UinputDevice::create() {
-        Ok(d) => {
-            eprintln!("mk-daemon: virtual keyboard created: {}", UINPUT_NAME);
-            Arc::new(Mutex::new(d))
-        }
-        Err(e) => {
-            eprintln!("mk-daemon: failed to create uinput device: {e}");
-            eprintln!("mk-daemon: make sure /dev/uinput is accessible");
-            std::process::exit(1);
-        }
-    };
-
-    // Create socket
-    let listener = match UnixListener::bind(SOCKET_PATH) {
-        Ok(l) => {
-            eprintln!("mk-daemon: listening on {SOCKET_PATH}");
-            // Set permissions so only the owner can connect
-            let _ = fs::set_permissions(
-                SOCKET_PATH,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            );
-            
-            // If run under sudo, chown the socket to the original user
-            if let Ok(sudo_uid_str) = std::env::var("SUDO_UID") {
-                if let Ok(uid) = sudo_uid_str.parse::<u32>() {
-                    let c_path = std::ffi::CString::new(SOCKET_PATH).unwrap();
-                    unsafe {
-                        libc::chown(c_path.as_ptr(), uid, u32::MAX);
-                    }
-                }
-            }
-            l
-        }
-        Err(e) => {
-            eprintln!("mk-daemon: failed to bind socket: {e}");
-            std::process::exit(1);
-        }
-    };
-
-    // Set socket to non-blocking for clean shutdown
-    listener.set_nonblocking(true).ok();
-
-    eprintln!("mk-daemon: ready. Press Ctrl+C to stop.");
-
-    // Handle Ctrl+C
-    static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    extern "C" fn signal_handler(_: libc::c_int) {
-        STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    unsafe {
-        libc::signal(libc::SIGINT, signal_handler as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, signal_handler as *const () as libc::sighandler_t);
-    }
-
-    loop {
-        if STOPPING.load(std::sync::atomic::Ordering::SeqCst) {
-            break;
-        }
-
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).ok();
-                handle_client(stream, device.clone());
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-            Err(_) => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-        }
-    }
-
-    eprintln!("mk-daemon: shutting down...");
-    let _ = fs::remove_file(SOCKET_PATH);
-    eprintln!("mk-daemon: stopped.");
 }
